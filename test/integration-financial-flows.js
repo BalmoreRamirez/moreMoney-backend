@@ -2,6 +2,10 @@
 
 require('dotenv').config();
 
+if (process.env.NODE_ENV !== 'test') {
+  throw new Error('La suite de integración solo puede ejecutarse con NODE_ENV=test.');
+}
+
 const databaseName = process.env.TEST_DB_DATABASE;
 if (!/^more_money_test(?:[_-][a-z0-9]+)*$/i.test(databaseName || '')) {
   throw new Error('Usa TEST_DB_DATABASE con un nombre aislado que comience por more_money_test.');

@@ -6,6 +6,7 @@ module.exports = (sequelize, DataTypes) => {
   class Prestamo extends Model {
     static associate(models) {
       Prestamo.belongsTo(models.Cuenta,      { foreignKey: 'cuenta_id',   as: 'cuenta' });
+      Prestamo.belongsTo(models.ClientePrestamo, { foreignKey: 'cliente_id', as: 'cliente' });
       Prestamo.hasMany(models.PagoPrestamo,  { foreignKey: 'prestamo_id', as: 'pagos', onDelete: 'CASCADE' });
     }
   }
@@ -20,6 +21,7 @@ module.exports = (sequelize, DataTypes) => {
     dias_duracion:        { type: DataTypes.INTEGER,       allowNull: true },
     estado:               { type: DataTypes.ENUM('activo', 'pagado'), allowNull: false, defaultValue: 'activo' },
     cuenta_id:            { type: DataTypes.INTEGER,       allowNull: false },
+    cliente_id:           { type: DataTypes.INTEGER,       allowNull: true },
   }, {
     sequelize,
     modelName: 'Prestamo',

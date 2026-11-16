@@ -2,17 +2,19 @@
 
 const db = require('../models');
 const { Op } = require('sequelize');
-const { Prestamo, PagoPrestamo, Cuenta, Transaccion, sequelize } = db;
+const { Prestamo, PagoPrestamo, Cuenta, Transaccion, ClientePrestamo, sequelize } = db;
 const { bloquearRegistros } = require('../utils/bloqueos');
 const { parsearCentavos, aCentavos, desdeCentavos } = require('../utils/montos');
 const { archivarMovimientos } = require('../utils/archivarMovimientos');
 const { calcularSaldoPrestamo } = require('../utils/saldosPrestamo');
+const { clasificarPrestamo } = require('../utils/clasificacionPrestamo');
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
 function includeBase() {
   return [
     { model: Cuenta,       as: 'cuenta',  attributes: ['id', 'nombre', 'tipo'] },
+    { model: ClientePrestamo, as: 'cliente' },
     { model: PagoPrestamo, as: 'pagos',   order: [['fecha_pago', 'ASC']] },
   ];
 }
@@ -20,7 +22,9 @@ function includeBase() {
 function mapPrestamo(p) {
   const json  = p.toJSON ? p.toJSON() : p;
   const pagos = json.pagos || [];
-  return { ...json, ...calcularSaldoPrestamo(json, pagos) };
+  const saldo = calcularSaldoPrestamo(json, pagos);
+  const { categoria_pago } = clasificarPrestamo(json, pagos);
+  return { ...json, ...saldo, categoria_pago };
 }
 
 // ─── CRUD ────────────────────────────────────────────────────────────────────
@@ -53,7 +57,18 @@ const show = async (req, res, next) => {
 const store = async (req, res, next) => {
   const t = await sequelize.transaction();
   try {
-    const { deudor_nombre, deudor_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id } = req.body;
+    const { deudor_nombre, deudor_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id, cliente_id } = req.body;
+
+    let cliente = null;
+    if (cliente_id) {
+      cliente = await ClientePrestamo.findByPk(cliente_id, { transaction: t, lock: t.LOCK.UPDATE });
+      if (!cliente) { await t.rollback(); return res.status(404).json({ error: 'Cliente no encontrado' }); }
+      if (!cliente.activo) { await t.rollback(); return res.status(422).json({ error: 'El cliente está desactivado y no puede recibir nuevos préstamos.' }); }
+    } else if (String(deudor_nombre || '').trim()) {
+      cliente = await ClientePrestamo.create({ nombre: String(deudor_nombre).trim(), contacto: deudor_contacto || null }, { transaction: t });
+    }
+    const nombreCliente = cliente?.nombre || deudor_nombre;
+    const contactoCliente = cliente?.contacto ?? deudor_contacto;
 
     const cuentas = await bloquearRegistros(Cuenta, [cuenta_id], t);
     const cuenta = cuentas.get(Number(cuenta_id));
@@ -66,7 +81,7 @@ const store = async (req, res, next) => {
     }
 
     const prestamo = await Prestamo.create(
-      { deudor_nombre, deudor_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion: dias_duracion || null, cuenta_id, estado: 'activo' },
+      { deudor_nombre: nombreCliente, deudor_contacto: contactoCliente, cliente_id: cliente?.id || null, capital, tasa_interes_mensual, fecha_inicio, dias_duracion: dias_duracion || null, cuenta_id, estado: 'activo' },
       { transaction: t },
     );
 
@@ -74,7 +89,7 @@ const store = async (req, res, next) => {
       cuenta_id,
       tipo:            'egreso',
       monto:           capital,
-      descripcion:     `Préstamo a ${deudor_nombre}`,
+      descripcion:     `Préstamo a ${nombreCliente}`,
       fecha:           fecha_inicio,
       referencia_tipo: 'prestamo',
       referencia_id:   prestamo.id,
@@ -102,7 +117,13 @@ const update = async (req, res, next) => {
       return res.status(422).json({ error: 'No se puede editar un préstamo pagado.' });
     }
 
-    const { deudor_nombre, deudor_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id } = req.body;
+    const { deudor_nombre, deudor_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id, cliente_id } = req.body;
+    let cliente = cliente_id ? await ClientePrestamo.findByPk(cliente_id, { transaction: t, lock: t.LOCK.UPDATE }) : null;
+    if (cliente_id && !cliente) { await t.rollback(); return res.status(404).json({ error: 'Cliente no encontrado' }); }
+    if (cliente && !cliente.activo && Number(prestamo.cliente_id) !== Number(cliente.id)) { await t.rollback(); return res.status(422).json({ error: 'El cliente está desactivado y no puede asignarse a otro préstamo.' }); }
+    if (!cliente && String(deudor_nombre || '').trim()) cliente = await ClientePrestamo.create({ nombre: String(deudor_nombre).trim(), contacto: deudor_contacto || null }, { transaction: t });
+    const nombreCliente = cliente?.nombre || deudor_nombre;
+    const contactoCliente = cliente?.contacto ?? deudor_contacto;
     const nuevoCapitalCentavos = parsearCentavos(capital);
     if (nuevoCapitalCentavos == null || nuevoCapitalCentavos <= 0) {
       await t.rollback();
@@ -176,8 +197,9 @@ const update = async (req, res, next) => {
     }
 
     await prestamo.update({
-      deudor_nombre,
-      deudor_contacto: deudor_contacto || null,
+      deudor_nombre: nombreCliente,
+      deudor_contacto: contactoCliente || null,
+      cliente_id: cliente?.id || null,
       capital: nuevoCapital,
       tasa_interes_mensual,
       fecha_inicio,
@@ -189,7 +211,7 @@ const update = async (req, res, next) => {
     await movimientoPrestamo.update({
       cuenta_id: cuentaDestinoId,
       monto: nuevoCapital,
-      descripcion: `Préstamo a ${deudor_nombre}`,
+      descripcion: `Préstamo a ${nombreCliente}`,
       fecha: fecha_inicio,
     }, { transaction: t });
 

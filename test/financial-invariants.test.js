@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parsearCentavos, aCentavos, desdeCentavos } = require('../src/utils/montos');
 const { calcularSaldoPrestamo } = require('../src/utils/saldosPrestamo');
+const { clasificarPrestamo } = require('../src/utils/clasificacionPrestamo');
 const { resumirSaldosTarjeta } = require('../src/utils/saldosTarjeta');
 const { bloquearRegistros } = require('../src/utils/bloqueos');
 const { archivarMovimientos } = require('../src/utils/archivarMovimientos');
@@ -41,6 +42,25 @@ test('el préstamo aplica el porcentaje de interés una sola vez sobre el capita
     saldo_pendiente: 140,
     ganancia: -100,
   });
+});
+
+test('un centavo de saldo pendiente no clasifica el préstamo como liquidado', () => {
+  const prestamo = { capital: '0.01', tasa_interes_mensual: '0.5000', fecha_inicio: '2026-11-16', dias_duracion: 30 };
+  const pagos = [{ monto: '0.01', fecha_pago: '2026-11-16' }];
+
+  assert.equal(calcularSaldoPrestamo(prestamo, pagos).saldo_pendiente, 0.01);
+  assert.deepEqual(clasificarPrestamo(prestamo, pagos, new Date('2026-11-16T12:00:00Z')), {
+    categoria_pago: 'pendiente', fecha_liquidacion: null,
+  });
+});
+
+test('clasifica la liquidación exacta antes, en y después del vencimiento', () => {
+  const prestamo = { capital: '100.00', tasa_interes_mensual: '0.0000', fecha_inicio: '2026-11-16', dias_duracion: 2 };
+  const clasificarEnFecha = (fecha_pago) => clasificarPrestamo(prestamo, [{ monto: '100.00', fecha_pago }], new Date('2026-11-16T12:00:00Z')).categoria_pago;
+
+  assert.equal(clasificarEnFecha('2026-11-16'), 'anticipado');
+  assert.equal(clasificarEnFecha('2026-11-17'), 'puntual');
+  assert.equal(clasificarEnFecha('2026-11-18'), 'tardio');
 });
 
 test('el cálculo de crédito de tarjeta descuenta cuotas pagadas del saldo usado', () => {
