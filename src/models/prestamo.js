@@ -14,7 +14,6 @@ module.exports = (sequelize, DataTypes) => {
   Prestamo.init({
     id:                   { type: DataTypes.INTEGER,       primaryKey: true, autoIncrement: true },
     deudor_nombre:        { type: DataTypes.STRING,        allowNull: false, validate: { notEmpty: true } },
-    deudor_contacto:      { type: DataTypes.STRING,        allowNull: true },
     capital:              { type: DataTypes.DECIMAL(10,2), allowNull: false, validate: { min: 0.01 } },
     tasa_interes_mensual: { type: DataTypes.DECIMAL(5,4),  allowNull: false, validate: { min: 0 } },
     fecha_inicio:         { type: DataTypes.DATEONLY,      allowNull: false },

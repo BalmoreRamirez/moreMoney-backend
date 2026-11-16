@@ -60,6 +60,24 @@ module.exports = {
       }
       const [cuentaPrincipal, , cuentaDigital] = cuentasDemo;
 
+      let clienteDemo = await findOne(queryInterface, 'clientes_prestamo', {
+        nombre: 'Cliente de demostración',
+      }, transaction);
+      if (!clienteDemo) {
+        clienteDemo = await insertOne(queryInterface, 'clientes_prestamo', {
+          nombre: 'Cliente de demostración',
+          contacto: 'demo@example.com',
+          activo: true,
+          created_at: now,
+          updated_at: now,
+        }, { nombre: 'Cliente de demostración' }, transaction);
+      } else if (!clienteDemo.contacto) {
+        await queryInterface.bulkUpdate('clientes_prestamo', {
+          contacto: 'demo@example.com',
+          updated_at: now,
+        }, { id: clienteDemo.id }, { transaction });
+      }
+
       const tarjeta = await insertOne(queryInterface, 'tarjetas', {
         nombre: TARJETA,
         banco: 'Banco de demostración',
@@ -187,7 +205,7 @@ module.exports = {
 
       const prestamo = await insertOne(queryInterface, 'prestamos', {
         deudor_nombre: 'Cliente de demostración',
-        deudor_contacto: 'demo@example.com',
+        cliente_id: clienteDemo.id,
         capital: 500,
         tasa_interes_mensual: 0.015,
         fecha_inicio: dateInMonth(-2, 1),

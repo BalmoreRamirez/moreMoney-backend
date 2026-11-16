@@ -53,11 +53,12 @@ const show = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
-// POST /api/prestamos  { deudor_nombre, deudor_contacto?, capital, tasa_interes_mensual, fecha_inicio, cuenta_id }
+// POST /api/prestamos  { deudor_nombre, cliente_contacto?, capital, tasa_interes_mensual, fecha_inicio, cuenta_id }
 const store = async (req, res, next) => {
   const t = await sequelize.transaction();
   try {
-    const { deudor_nombre, deudor_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id, cliente_id } = req.body;
+    const { deudor_nombre, cliente_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id, cliente_id } = req.body;
+    const contactoClienteNuevo = cliente_contacto ?? req.body.deudor_contacto ?? null; // alias temporal para clientes anteriores del API
 
     let cliente = null;
     if (cliente_id) {
@@ -65,10 +66,9 @@ const store = async (req, res, next) => {
       if (!cliente) { await t.rollback(); return res.status(404).json({ error: 'Cliente no encontrado' }); }
       if (!cliente.activo) { await t.rollback(); return res.status(422).json({ error: 'El cliente está desactivado y no puede recibir nuevos préstamos.' }); }
     } else if (String(deudor_nombre || '').trim()) {
-      cliente = await ClientePrestamo.create({ nombre: String(deudor_nombre).trim(), contacto: deudor_contacto || null }, { transaction: t });
+      cliente = await ClientePrestamo.create({ nombre: String(deudor_nombre).trim(), contacto: contactoClienteNuevo || null }, { transaction: t });
     }
     const nombreCliente = cliente?.nombre || deudor_nombre;
-    const contactoCliente = cliente?.contacto ?? deudor_contacto;
 
     const cuentas = await bloquearRegistros(Cuenta, [cuenta_id], t);
     const cuenta = cuentas.get(Number(cuenta_id));
@@ -81,7 +81,7 @@ const store = async (req, res, next) => {
     }
 
     const prestamo = await Prestamo.create(
-      { deudor_nombre: nombreCliente, deudor_contacto: contactoCliente, cliente_id: cliente?.id || null, capital, tasa_interes_mensual, fecha_inicio, dias_duracion: dias_duracion || null, cuenta_id, estado: 'activo' },
+      { deudor_nombre: nombreCliente, cliente_id: cliente?.id || null, capital, tasa_interes_mensual, fecha_inicio, dias_duracion: dias_duracion || null, cuenta_id, estado: 'activo' },
       { transaction: t },
     );
 
@@ -117,13 +117,13 @@ const update = async (req, res, next) => {
       return res.status(422).json({ error: 'No se puede editar un préstamo pagado.' });
     }
 
-    const { deudor_nombre, deudor_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id, cliente_id } = req.body;
+    const { deudor_nombre, cliente_contacto, capital, tasa_interes_mensual, fecha_inicio, dias_duracion, cuenta_id, cliente_id } = req.body;
+    const contactoClienteNuevo = cliente_contacto ?? req.body.deudor_contacto ?? null; // alias temporal para clientes anteriores del API
     let cliente = cliente_id ? await ClientePrestamo.findByPk(cliente_id, { transaction: t, lock: t.LOCK.UPDATE }) : null;
     if (cliente_id && !cliente) { await t.rollback(); return res.status(404).json({ error: 'Cliente no encontrado' }); }
     if (cliente && !cliente.activo && Number(prestamo.cliente_id) !== Number(cliente.id)) { await t.rollback(); return res.status(422).json({ error: 'El cliente está desactivado y no puede asignarse a otro préstamo.' }); }
-    if (!cliente && String(deudor_nombre || '').trim()) cliente = await ClientePrestamo.create({ nombre: String(deudor_nombre).trim(), contacto: deudor_contacto || null }, { transaction: t });
+    if (!cliente && String(deudor_nombre || '').trim()) cliente = await ClientePrestamo.create({ nombre: String(deudor_nombre).trim(), contacto: contactoClienteNuevo || null }, { transaction: t });
     const nombreCliente = cliente?.nombre || deudor_nombre;
-    const contactoCliente = cliente?.contacto ?? deudor_contacto;
     const nuevoCapitalCentavos = parsearCentavos(capital);
     if (nuevoCapitalCentavos == null || nuevoCapitalCentavos <= 0) {
       await t.rollback();
@@ -198,7 +198,6 @@ const update = async (req, res, next) => {
 
     await prestamo.update({
       deudor_nombre: nombreCliente,
-      deudor_contacto: contactoCliente || null,
       cliente_id: cliente?.id || null,
       capital: nuevoCapital,
       tasa_interes_mensual,
