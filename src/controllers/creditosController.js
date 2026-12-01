@@ -1,8 +1,10 @@
 'use strict';
 
 const db = require('../models');
-const { CreditoRecibido, CuotaCredito, Cuenta, Transaccion, sequelize } = db;
+const { CreditoRecibido, CuotaCredito, Cuenta, Tarjeta, Transaccion, sequelize } = db;
 const { bloquearRegistros } = require('../utils/bloqueos');
+const { calcularSaldosTarjeta } = require('../utils/saldosTarjeta');
+const { calcFechasCuotas } = require('../utils/fechasCuotas');
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -68,6 +70,7 @@ function generarCuotasCompuesto(capital, tasa, n, fechaInicio) {
 function includeBase() {
   return [
     { model: Cuenta,      as: 'cuenta', attributes: ['id', 'nombre', 'tipo'] },
+    { model: Tarjeta,     as: 'tarjeta', attributes: ['id', 'nombre', 'banco', 'dia_corte', 'dia_pago'], required: false },
     { model: CuotaCredito, as: 'cuotas', order: [['numero_cuota', 'ASC']] },
   ];
 }
@@ -121,8 +124,27 @@ const store = async (req, res, next) => {
     const cuenta = await Cuenta.findByPk(cuenta_id);
     if (!cuenta) { await t.rollback(); return res.status(404).json({ error: 'Cuenta no encontrada' }); }
 
+    // Crédito sobre tarjeta: consume cupo por el capital y exige cuenta de pago configurada.
+    const tarjetaId = req.body.tarjeta_id ? Number(req.body.tarjeta_id) : null;
+    let tarjeta = null;
+    if (tarjetaId) {
+      const tarjetas = await bloquearRegistros(Tarjeta, [tarjetaId], t);
+      tarjeta = tarjetas.get(tarjetaId);
+      if (!tarjeta) { await t.rollback(); return res.status(404).json({ error: 'Tarjeta no encontrada' }); }
+      if (!tarjeta.cuenta_pago_id) {
+        await t.rollback();
+        return res.status(422).json({ error: 'La tarjeta necesita una cuenta de pago configurada para tomar un crédito sobre ella.' });
+      }
+      const saldos = await calcularSaldosTarjeta(sequelize, tarjeta.id, t);
+      const capitalNumero = Number(capital);
+      if (!Number.isFinite(capitalNumero) || capitalNumero <= 0 || capitalNumero > saldos.saldo_disponible) {
+        await t.rollback();
+        return res.status(422).json({ error: `El capital no puede superar el disponible de la tarjeta ($${saldos.saldo_disponible.toFixed(2)}).` });
+      }
+    }
+
     const credito = await CreditoRecibido.create(
-      { nombre, capital, tipo_interes, tasa_mensual, num_cuotas, fecha_inicio, cuenta_id, proposito_tipo: proposito_tipo || null, proposito_id: proposito_id || null, estado: 'activo' },
+      { nombre, capital, tipo_interes, tasa_mensual, num_cuotas, fecha_inicio, cuenta_id, proposito_tipo: proposito_tipo || null, proposito_id: proposito_id || null, tarjeta_id: tarjeta ? tarjeta.id : null, estado: 'activo' },
       { transaction: t },
     );
 
@@ -130,6 +152,12 @@ const store = async (req, res, next) => {
     const cuotas = tipo_interes === 'simple'
       ? generarCuotasSimple(capital, tasa_mensual, num_cuotas, fecha_inicio)
       : generarCuotasCompuesto(capital, tasa_mensual, num_cuotas, fecha_inicio);
+
+    // En tarjeta, las fechas siguen el ciclo de corte y pago (DEC-007).
+    if (tarjeta) {
+      const fechas = calcFechasCuotas(fecha_inicio, tarjeta.dia_corte, tarjeta.dia_pago, Number(num_cuotas));
+      cuotas.forEach((q, i) => { q.fecha_estimada = fechas[i]; });
+    }
 
     await CuotaCredito.bulkCreate(
       cuotas.map(q => ({ ...q, credito_id: credito.id })),
@@ -140,7 +168,7 @@ const store = async (req, res, next) => {
       cuenta_id,
       tipo:            'ingreso',
       monto:           capital,
-      descripcion:     `Crédito recibido — ${nombre}`,
+      descripcion:     tarjeta ? `Crédito sobre tarjeta ${tarjeta.nombre} — ${nombre}` : `Crédito recibido — ${nombre}`,
       fecha:           fecha_inicio,
       referencia_tipo: 'credito_recibido',
       referencia_id:   credito.id,
@@ -202,6 +230,10 @@ const pagarCuota = async (req, res, next) => {
     });
     if (!credito)            { await t.rollback(); return res.status(404).json({ error: 'Crédito no encontrado' }); }
     if (credito.estado === 'pagado') { await t.rollback(); return res.status(422).json({ error: 'Este crédito ya está pagado.' }); }
+    if (credito.tarjeta_id) {
+      await t.rollback();
+      return res.status(422).json({ error: 'Las cuotas de un crédito sobre tarjeta se pagan al confirmar el pago del corte de la tarjeta.' });
+    }
 
     const cuotas = await CuotaCredito.findAll({
       where: { credito_id: credito.id },

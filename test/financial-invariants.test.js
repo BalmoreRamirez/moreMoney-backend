@@ -156,3 +156,26 @@ test('calcFechasCuotas limita días inexistentes al fin de mes', () => {
   assert.deepEqual(calcFechasCuotas('2027-02-28', 31, 15, 1), ['2027-03-15']);
   assert.deepEqual(calcFechasCuotas('2026-12-31', 31, 31, 2), ['2027-01-31', '2027-02-28']);
 });
+
+test('resumirSaldosTarjeta opera en centavos y suma el capital pendiente de créditos', () => {
+  // 500 - 300.10 debe dar exactamente 199.90 (en flotante daría 199.89999…).
+  const exacto = resumirSaldosTarjeta({
+    limite_credito: '500.00', sum_normales: '100.05', sum_tasa_cero: '200.05', sum_cuotas_pagadas: '0',
+  });
+  assert.equal(exacto.saldo_gastado, 300.1);
+  assert.equal(exacto.saldo_disponible, 199.9);
+
+  const conCredito = resumirSaldosTarjeta({
+    limite_credito: '500.00', sum_normales: '0.10', sum_tasa_cero: '0.20', sum_cuotas_pagadas: '0',
+    sum_creditos_capital: '199.70',
+  });
+  assert.equal(conCredito.saldo_gastado, 200);
+  assert.equal(conCredito.saldo_disponible, 300);
+
+  // Las cuotas pagadas liberan cupo y el gastado nunca es negativo.
+  const sinDeuda = resumirSaldosTarjeta({
+    limite_credito: '100.00', sum_normales: '0', sum_tasa_cero: '10.00', sum_cuotas_pagadas: '10.00',
+  });
+  assert.equal(sinDeuda.saldo_gastado, 0);
+  assert.equal(sinDeuda.saldo_disponible, 100);
+});

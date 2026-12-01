@@ -2,7 +2,8 @@
 
 const { Op } = require('sequelize');
 const db = require('../models');
-const { Tarjeta, CompraNormal, CompraTasaCero, CuotaMensual, Cuenta, Transaccion, sequelize } = db;
+const { Tarjeta, CompraNormal, CompraTasaCero, CuotaMensual, CreditoRecibido, CuotaCredito, Cuenta, Transaccion, sequelize } = db;
+const { calcularSaldosTarjeta } = require('../utils/saldosTarjeta');
 const { bloquearRegistros } = require('../utils/bloqueos');
 
 function monthRange(year, month) {
@@ -50,6 +51,20 @@ function billingCycleForPagoMonth(year, month, diaCorte, diaPago) {
   };
 }
 
+// Cuotas pendientes de créditos tomados sobre una tarjeta que vencen en el rango.
+function cuotasCreditoPendientes(tarjetaId, fechaInicio, fechaFin, transaction) {
+  return CuotaCredito.findAll({
+    where: { estado: 'pendiente', fecha_estimada: { [Op.between]: [fechaInicio, fechaFin] } },
+    include: [{
+      model: CreditoRecibido, as: 'credito',
+      where: { tarjeta_id: tarjetaId, estado: 'activo' }, required: true,
+      attributes: ['id', 'nombre', 'num_cuotas'],
+    }],
+    order: [['fecha_estimada', 'ASC']],
+    transaction,
+  });
+}
+
 // GET /api/calendario?year=YYYY&month=MM
 const getCalendario = async (req, res, next) => {
   try {
@@ -94,6 +109,10 @@ const getCalendario = async (req, res, next) => {
       const cuotasEnMes = cuotasPendientes.length;
       const montoCuotas = cuotasPendientes.reduce((s, c) => s + parseFloat(c.monto_cuota), 0);
 
+      const creditosPendientes = await cuotasCreditoPendientes(t.id, fechaInicio, fechaFin);
+      const cuotasCredito      = creditosPendientes.length;
+      const montoCreditos      = creditosPendientes.reduce((s, c) => s + parseFloat(c.monto_total_cuota), 0);
+
       events.push({
         type:             'pago',
         day:              diaPago,
@@ -101,9 +120,9 @@ const getCalendario = async (req, res, next) => {
         tarjeta_nombre:   t.nombre,
         banco:            t.banco,
         cuenta_pago_id:   t.cuenta_pago_id ?? null,
-        tiene_pendientes: pendingNormales > 0 || cuotasEnMes > 0,
-        pendientes_count: pendingNormales + cuotasEnMes,
-        monto_total:      parseFloat((montoNormales + montoCuotas).toFixed(2)),
+        tiene_pendientes: pendingNormales > 0 || cuotasEnMes > 0 || cuotasCredito > 0,
+        pendientes_count: pendingNormales + cuotasEnMes + cuotasCredito,
+        monto_total:      parseFloat((montoNormales + montoCuotas + montoCreditos).toFixed(2)),
       });
     }
 
@@ -143,8 +162,11 @@ const getDetallePago = async (req, res, next) => {
       order: [['fecha_estimada_pago', 'ASC']],
     });
 
+    const cuotas_credito = await cuotasCreditoPendientes(tarjeta.id, fechaInicio, fechaFin);
+
     const total_normales = parseFloat(compras_normales.filter(c => c.estado === 'pendiente').reduce((s, c) => s + parseFloat(c.monto), 0).toFixed(2));
     const total_cuotas   = parseFloat(cuotas.reduce((s, c) => s + parseFloat(c.monto_cuota), 0).toFixed(2));
+    const total_creditos = parseFloat(cuotas_credito.reduce((s, c) => s + parseFloat(c.monto_total_cuota), 0).toFixed(2));
 
     res.json({
       tarjeta,
@@ -152,9 +174,11 @@ const getDetallePago = async (req, res, next) => {
       ciclo_fin:       ciclo.fechaFin,
       compras_normales,
       cuotas,
+      cuotas_credito,
       total_normales,
       total_cuotas,
-      total: parseFloat((total_normales + total_cuotas).toFixed(2)),
+      total_creditos,
+      total: parseFloat((total_normales + total_cuotas + total_creditos).toFixed(2)),
     });
   } catch (err) { next(err); }
 };
@@ -204,9 +228,12 @@ const confirmarPago = async (req, res, next) => {
       transaction: t,
     });
 
+    const cuotasCredito = await cuotasCreditoPendientes(tarjeta.id, fechaInicio, fechaFin, t);
+
     const total_normales = compras_pendientes.reduce((s, c) => s + parseFloat(c.monto), 0);
     const total_cuotas   = cuotas.reduce((s, c) => s + parseFloat(c.monto_cuota), 0);
-    const total          = parseFloat((total_normales + total_cuotas).toFixed(2));
+    const total_creditos = cuotasCredito.reduce((s, c) => s + parseFloat(c.monto_total_cuota), 0);
+    const total          = parseFloat((total_normales + total_cuotas + total_creditos).toFixed(2));
 
     // Validate cuenta when there is something to pay
     if (total > 0 && !cuenta_id) {
@@ -266,6 +293,19 @@ const confirmarPago = async (req, res, next) => {
       }
     }
 
+    // Marcar cuotas de créditos sobre tarjeta y cerrar los créditos completos
+    const hoy = new Date().toISOString().split('T')[0];
+    for (const cuota of cuotasCredito) {
+      await cuota.update({ estado: 'pagada', fecha_pago: hoy }, { transaction: t });
+      const restantes = await CuotaCredito.count({
+        where: { credito_id: cuota.credito_id, estado: 'pendiente' },
+        transaction: t,
+      });
+      if (restantes === 0) {
+        await CreditoRecibido.update({ estado: 'pagado' }, { where: { id: cuota.credito_id }, transaction: t });
+      }
+    }
+
     // Create egreso transaction in the selected account
     if (total > 0 && cuenta_id) {
       const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
@@ -283,28 +323,15 @@ const confirmarPago = async (req, res, next) => {
 
     await t.commit();
 
-    const [[row]] = await sequelize.query(
-      `SELECT t.limite_credito,
-         COALESCE((SELECT SUM(cn.monto) FROM compras_normales cn WHERE cn.tarjeta_id = :id AND cn.estado = 'pendiente'), 0) AS sum_normales,
-         COALESCE((SELECT SUM(ctc.monto_total) FROM compras_tasa_cero ctc WHERE ctc.tarjeta_id = :id AND ctc.estado = 'activa'), 0) AS sum_tasa_cero,
-         COALESCE((SELECT SUM(cm.monto_cuota) FROM cuotas_mensuales cm INNER JOIN compras_tasa_cero ctc ON cm.tasa_cero_id = ctc.id WHERE ctc.tarjeta_id = :id AND ctc.estado = 'activa' AND cm.estado = 'pagada'), 0) AS sum_cuotas_pagadas
-       FROM tarjetas t WHERE t.id = :id`,
-      { replacements: { id: tarjeta_id } },
-    );
-
-    const limite  = parseFloat(row.limite_credito);
-    const gastado = parseFloat(row.sum_normales) + parseFloat(row.sum_tasa_cero) - parseFloat(row.sum_cuotas_pagadas);
+    const saldos = await calcularSaldosTarjeta(sequelize, tarjeta.id);
 
     res.json({
       ok:               true,
       normales_pagadas: updatedNormales,
       cuotas_pagadas:   cuotas.length,
+      cuotas_credito_pagadas: cuotasCredito.length,
       total_pagado:     total,
-      saldos: {
-        limite_credito:   limite,
-        saldo_gastado:    Math.max(0, gastado),
-        saldo_disponible: limite - Math.max(0, gastado),
-      },
+      saldos,
     });
   } catch (err) {
     await t.rollback();

@@ -44,6 +44,7 @@ const prestamosController = require('../src/controllers/prestamosController');
 const creditosController = require('../src/controllers/creditosController');
 const tarjetasController = require('../src/controllers/tarjetasController');
 const calendarioController = require('../src/controllers/calendarioController');
+const reportesController = require('../src/controllers/reportesController');
 
 function invocar(handler, { body = {}, params = {}, query = {}, usuario = null } = {}) {
   return new Promise((resolve, reject) => {
@@ -583,6 +584,97 @@ test('créditos generan cronograma, exigen orden, registran cuotas y revierten a
   assert.equal(otro.status, 201);
   assert.equal((await invocar(creditosController.destroy, { params: { id: otro.data.id } })).status, 204);
   assert.equal(await CuotaCredito.count({ where: { credito_id: otro.data.id } }), 0);
+});
+
+test('créditos sobre tarjeta consumen cupo, se pagan con el corte y se revierten (SPEC-020)', async (t) => {
+  const cuentaDestino = await crearCuenta(0);
+  const cuentaPago = await crearCuenta(1000);
+  const alta = await invocar(tarjetasController.store, { body: {
+    nombre: 'IT tarjeta crédito', banco: 'Pruebas', limite_credito: 500,
+    dia_corte: 24, dia_pago: 18, cuenta_pago_id: cuentaPago.id,
+  } });
+  assert.equal(alta.status, 201);
+  const tarjetaId = alta.data.id;
+  const sinCuentaPago = await invocar(tarjetasController.store, { body: {
+    nombre: 'IT tarjeta sin pago', banco: 'Pruebas', limite_credito: 500, dia_corte: 24, dia_pago: 18,
+  } });
+  const ids = { creditos: [], tarjetas: [tarjetaId, sinCuentaPago.data.id] };
+  t.after(async () => {
+    await Transaccion.destroy({ where: { cuenta_id: [cuentaDestino.id, cuentaPago.id] } });
+    await CuotaCredito.destroy({ where: { credito_id: ids.creditos } });
+    await CreditoRecibido.destroy({ where: { id: ids.creditos } });
+    await Tarjeta.destroy({ where: { id: ids.tarjetas } });
+    await cuentaDestino.destroy();
+    await cuentaPago.destroy();
+  });
+
+  const nuevo = (extra = {}) => ({ body: {
+    nombre: 'IT adelanto', capital: 300, tipo_interes: 'simple', tasa_mensual: 0.01,
+    num_cuotas: 3, fecha_inicio: '2026-11-10', cuenta_id: cuentaDestino.id, tarjeta_id: tarjetaId, ...extra,
+  } });
+  const disponible = async () => (await invocar(tarjetasController.show, { params: { id: tarjetaId } })).data.saldos.saldo_disponible;
+
+  // Rechazos: capital sobre el disponible y tarjeta sin cuenta de pago.
+  assert.equal((await invocar(creditosController.store, nuevo({ capital: 600 }))).status, 422);
+  assert.equal((await invocar(creditosController.store, nuevo({ tarjeta_id: sinCuentaPago.data.id }))).status, 422);
+  assert.equal(await disponible(), 500);
+
+  // CA-01: baja el disponible por el capital y sube la cuenta en el mismo monto.
+  const credito = await invocar(creditosController.store, nuevo());
+  assert.equal(credito.status, 201);
+  ids.creditos.push(credito.data.id);
+  assert.equal(await disponible(), 200);
+  assert.equal((await Cuenta.calcularSaldo(cuentaDestino.id, sequelize)).saldo_actual, 300);
+
+  // CA-02: fechas según el ciclo (compra antes del corte: primer pago el 18 de diciembre).
+  const cuotas = [...credito.data.cuotas].sort((a, b) => a.numero_cuota - b.numero_cuota);
+  assert.deepEqual(cuotas.map((c) => String(c.fecha_estimada).slice(0, 10)), ['2026-12-18', '2027-01-18', '2027-02-18']);
+
+  // CA-04: pagar desde Créditos se rechaza y no cambia nada.
+  const manual = await invocar(creditosController.pagarCuota, {
+    params: { id: credito.data.id, cuotaId: cuotas[0].id }, body: { cuenta_pago_id: cuentaPago.id, fecha_pago: '2026-12-18' },
+  });
+  assert.equal(manual.status, 422);
+  assert.equal(await disponible(), 200);
+
+  // Calendario y detalle suman la cuota (CA-07).
+  const detalle = await invocar(calendarioController.getDetallePago, { query: { tarjeta_id: tarjetaId, year: 2026, month: 12 } });
+  assert.equal(detalle.data.total_creditos, parseFloat(cuotas[0].monto_total_cuota));
+  assert.equal(detalle.data.total, detalle.data.total_creditos);
+  const cal = await invocar(calendarioController.getCalendario, { query: { year: 2026, month: 12 } });
+  assert.ok(cal.data.events.some((e) => e.type === 'pago' && e.tarjeta_id === tarjetaId && e.monto_total === detalle.data.total));
+
+  // Reportes: el mensual y el historial incluyen la cuota de crédito igual que el calendario.
+  const mensual = await invocar(reportesController.getMensual, { query: { year: 2026, month: 12 } });
+  const filaMensual = mensual.data.resumen.find((r) => r.tarjeta_id === tarjetaId);
+  assert.equal(filaMensual.total_creditos, parseFloat(cuotas[0].monto_total_cuota));
+  assert.equal(filaMensual.total, detalle.data.total);
+  assert.equal(filaMensual.creditos_detalle.length, 1);
+
+  // CA-03: dos confirmaciones concurrentes cobran una sola vez y liberan solo el capital de la cuota.
+  const pagos = await Promise.all([
+    invocar(calendarioController.confirmarPago, { body: { tarjeta_id: tarjetaId, year: 2026, month: 12 } }),
+    invocar(calendarioController.confirmarPago, { body: { tarjeta_id: tarjetaId, year: 2026, month: 12 } }),
+  ]);
+  assert.deepEqual(pagos.map((p) => p.status).sort(), [200, 200]);
+  assert.equal(pagos.filter((p) => p.data.cuotas_credito_pagadas === 1).length, 1);
+  const egresos = await Transaccion.count({ where: { cuenta_id: cuentaPago.id, referencia_tipo: 'pago_tarjeta' } });
+  assert.equal(egresos, 1);
+  assert.equal(await disponible(), 200 + parseFloat(cuotas[0].capital_cuota));
+
+  // CA-05: con una cuota pagada no se puede eliminar el crédito ni la tarjeta.
+  assert.equal((await invocar(creditosController.destroy, { params: { id: credito.data.id } })).status, 422);
+  assert.equal((await invocar(tarjetasController.destroy, { params: { id: tarjetaId } })).status, 422);
+
+  // CA-05: sin cuotas pagadas revierte ingreso y cupo.
+  const otro = await invocar(creditosController.store, nuevo({ capital: 100, num_cuotas: 2 }));
+  ids.creditos.push(otro.data.id);
+  const antes = await disponible();
+  const saldoCuentaAntes = (await Cuenta.calcularSaldo(cuentaDestino.id, sequelize)).saldo_actual;
+  assert.equal((await invocar(creditosController.destroy, { params: { id: otro.data.id } })).status, 204);
+  assert.equal(await disponible(), antes + 100);
+  assert.equal((await Cuenta.calcularSaldo(cuentaDestino.id, sequelize)).saldo_actual, saldoCuentaAntes - 100);
+  assert.equal(await Transaccion.count({ where: { referencia_tipo: 'credito_recibido', referencia_id: otro.data.id } }), 0);
 });
 
 test('las cuotas tasa cero se fechan según el ciclo de corte y pago (DEC-007)', async (t) => {

@@ -2,7 +2,7 @@
 
 const { Op } = require('sequelize');
 const db = require('../models');
-const { Tarjeta, CompraNormal, CompraTasaCero, CuotaMensual, sequelize } = db;
+const { Tarjeta, CompraNormal, CompraTasaCero, CuotaMensual, CreditoRecibido, CuotaCredito, sequelize } = db;
 
 // GET /api/reportes/flujo-tarjetas?periodo=dia|semana|mes|anio
 const getFlujoTarjetas = async (req, res, next) => {
@@ -79,7 +79,7 @@ const getMensual = async (req, res, next) => {
     const tarjetas = await Tarjeta.findAll({ order: [['nombre', 'ASC']] });
 
     const resumen = await Promise.all(tarjetas.map(async (t) => {
-      const [normalesRows, cuotasRows] = await Promise.all([
+      const [normalesRows, cuotasRows, creditosRows] = await Promise.all([
         CompraNormal.findAll({
           where: { tarjeta_id: t.id, estado: 'pendiente' },
           attributes: ['monto'],
@@ -93,10 +93,20 @@ const getMensual = async (req, res, next) => {
           }],
           attributes: ['monto_cuota', 'numero_cuota'],
         }),
+        CuotaCredito.findAll({
+          where: { estado: 'pendiente', fecha_estimada: { [Op.between]: [fechaInicio, fechaFin] } },
+          include: [{
+            model: CreditoRecibido, as: 'credito',
+            where: { tarjeta_id: t.id, estado: 'activo' }, required: true,
+            attributes: ['id', 'nombre', 'num_cuotas'],
+          }],
+          attributes: ['monto_total_cuota', 'numero_cuota'],
+        }),
       ]);
 
       const total_normales = parseFloat(normalesRows.reduce((s, c) => s + parseFloat(c.monto), 0).toFixed(2));
       const total_cuotas   = parseFloat(cuotasRows.reduce((s, c) => s + parseFloat(c.monto_cuota), 0).toFixed(2));
+      const total_creditos = parseFloat(creditosRows.reduce((s, c) => s + parseFloat(c.monto_total_cuota), 0).toFixed(2));
 
       return {
         tarjeta_id:      t.id,
@@ -105,13 +115,20 @@ const getMensual = async (req, res, next) => {
         dia_pago:        t.dia_pago,
         total_normales,
         total_cuotas,
-        total:           parseFloat((total_normales + total_cuotas).toFixed(2)),
+        total_creditos,
+        total:           parseFloat((total_normales + total_cuotas + total_creditos).toFixed(2)),
         normales_count:  normalesRows.length,
         cuotas_detalle:  cuotasRows.map(c => ({
           nombre_compra: c.compra_tasa_cero.nombre,
           numero_cuota:  c.numero_cuota,
           total_cuotas:  c.compra_tasa_cero.total_cuotas,
           monto_cuota:   parseFloat(c.monto_cuota),
+        })),
+        creditos_detalle: creditosRows.map(c => ({
+          nombre_credito: c.credito.nombre,
+          numero_cuota:   c.numero_cuota,
+          total_cuotas:   c.credito.num_cuotas,
+          monto_cuota:    parseFloat(c.monto_total_cuota),
         })),
       };
     }));
@@ -182,7 +199,7 @@ const getHistorialTarjetas = async (req, res, next) => {
     const meses = Math.min(Math.max(parseInt(req.query.meses) || 6, 1), 12);
     const intervalo = meses - 1;
 
-    const [tarjetas, [normales], [cuotas]] = await Promise.all([
+    const [tarjetas, [normales], [cuotas], [creditos]] = await Promise.all([
       Tarjeta.findAll({ order: [['nombre', 'ASC']] }),
       sequelize.query(
         `SELECT tarjeta_id, TO_CHAR(fecha_compra,'YYYY-MM') AS mes,
@@ -198,6 +215,15 @@ const getHistorialTarjetas = async (req, res, next) => {
          JOIN compras_tasa_cero ct ON ct.id = cm.tasa_cero_id
          WHERE cm.fecha_estimada_pago >= DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '${intervalo} months'
          GROUP BY ct.tarjeta_id, TO_CHAR(cm.fecha_estimada_pago,'YYYY-MM')`
+      ),
+      sequelize.query(
+        `SELECT cr.tarjeta_id, TO_CHAR(cc.fecha_estimada,'YYYY-MM') AS mes,
+                COALESCE(SUM(cc.monto_total_cuota::numeric),0) AS total
+         FROM cuotas_credito cc
+         JOIN creditos_recibidos cr ON cr.id = cc.credito_id
+         WHERE cr.tarjeta_id IS NOT NULL
+           AND cc.fecha_estimada >= DATE_TRUNC('month', CURRENT_DATE) - INTERVAL '${intervalo} months'
+         GROUP BY cr.tarjeta_id, TO_CHAR(cc.fecha_estimada,'YYYY-MM')`
       ),
     ]);
 
@@ -219,6 +245,11 @@ const getHistorialTarjetas = async (req, res, next) => {
     cuotas.forEach(r => {
       if (!cuotasMap[r.tarjeta_id]) cuotasMap[r.tarjeta_id] = {};
       cuotasMap[r.tarjeta_id][r.mes] = parseFloat(r.total);
+    });
+    // Las cuotas de créditos sobre tarjeta se suman a las cuotas del mes de la tarjeta.
+    creditos.forEach(r => {
+      if (!cuotasMap[r.tarjeta_id]) cuotasMap[r.tarjeta_id] = {};
+      cuotasMap[r.tarjeta_id][r.mes] = (cuotasMap[r.tarjeta_id][r.mes] || 0) + parseFloat(r.total);
     });
 
     const data = tarjetas.map(t => ({

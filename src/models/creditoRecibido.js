@@ -6,6 +6,7 @@ module.exports = (sequelize, DataTypes) => {
   class CreditoRecibido extends Model {
     static associate(models) {
       CreditoRecibido.belongsTo(models.Cuenta, { foreignKey: 'cuenta_id', as: 'cuenta' });
+      CreditoRecibido.belongsTo(models.Tarjeta, { foreignKey: 'tarjeta_id', as: 'tarjeta' });
       CreditoRecibido.hasMany(models.CuotaCredito, { foreignKey: 'credito_id', as: 'cuotas', onDelete: 'CASCADE' });
     }
   }
@@ -19,6 +20,7 @@ module.exports = (sequelize, DataTypes) => {
     num_cuotas:     { type: DataTypes.INTEGER,        allowNull: false, validate: { min: 1 } },
     fecha_inicio:   { type: DataTypes.DATEONLY,       allowNull: false },
     cuenta_id:      { type: DataTypes.INTEGER,        allowNull: false },
+    tarjeta_id:     { type: DataTypes.INTEGER,        allowNull: true },
     proposito_tipo: { type: DataTypes.STRING,         allowNull: true },
     proposito_id:   { type: DataTypes.INTEGER,        allowNull: true },
     estado:         { type: DataTypes.ENUM('activo', 'pagado'), allowNull: false, defaultValue: 'activo' },

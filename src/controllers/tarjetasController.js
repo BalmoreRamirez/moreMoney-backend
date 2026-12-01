@@ -1,7 +1,7 @@
 'use strict';
 
 const db = require('../models');
-const { Tarjeta, CompraNormal, CompraTasaCero, CuotaMensual, Cuenta, sequelize } = db;
+const { Tarjeta, CompraNormal, CompraTasaCero, CuotaMensual, CreditoRecibido, CuotaCredito, Cuenta, sequelize } = db;
 const { bloquearRegistros } = require('../utils/bloqueos');
 const { calcularSaldosTarjeta } = require('../utils/saldosTarjeta');
 
@@ -56,7 +56,13 @@ const show = async (req, res, next) => {
       order: [['fecha_compra', 'DESC']],
     });
 
-    res.json({ tarjeta, saldos, compras_normales, compras_tasa_cero });
+    const creditos = await CreditoRecibido.findAll({
+      where: { tarjeta_id: tarjeta.id },
+      include: [{ model: CuotaCredito, as: 'cuotas' }],
+      order: [['fecha_inicio', 'DESC'], [{ model: CuotaCredito, as: 'cuotas' }, 'numero_cuota', 'ASC']],
+    });
+
+    res.json({ tarjeta, saldos, compras_normales, compras_tasa_cero, creditos });
   } catch (err) { next(err); }
 };
 
@@ -107,9 +113,10 @@ const destroy = async (req, res, next) => {
 
     const comprasNormales = await CompraNormal.count({ where: { tarjeta_id: tarjeta.id }, transaction: t });
     const comprasTasaCero = await CompraTasaCero.count({ where: { tarjeta_id: tarjeta.id }, transaction: t });
-    if (comprasNormales || comprasTasaCero) {
+    const creditos = await CreditoRecibido.count({ where: { tarjeta_id: tarjeta.id }, transaction: t });
+    if (comprasNormales || comprasTasaCero || creditos) {
       await t.rollback();
-      return res.status(422).json({ error: 'No se puede eliminar una tarjeta con compras registradas.' });
+      return res.status(422).json({ error: 'No se puede eliminar una tarjeta con compras o créditos registrados.' });
     }
 
     await tarjeta.destroy({ transaction: t });
