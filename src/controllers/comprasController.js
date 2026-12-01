@@ -3,23 +3,10 @@
 const db = require('../models');
 const { Tarjeta, CompraNormal, CompraTasaCero, CuotaMensual, sequelize } = db;
 const { bloquearRegistros } = require('../utils/bloqueos');
+const { calcFechasCuotas } = require('../utils/fechasCuotas');
 const { calcularSaldosTarjeta } = require('../utils/saldosTarjeta');
 
 // Proyecta las fechas de pago a partir de la fecha de compra y el dia_pago de la tarjeta
-function calcFechasPago(fechaCompra, diaPago, totalCuotas) {
-  const base = new Date(fechaCompra + 'T12:00:00Z');
-  const results = [];
-  for (let i = 1; i <= totalCuotas; i++) {
-    let month = base.getUTCMonth() + i;
-    let year  = base.getUTCFullYear() + Math.floor(month / 12);
-    month = month % 12;
-    const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
-    const day = Math.min(diaPago, lastDay);
-    results.push(new Date(Date.UTC(year, month, day)).toISOString().split('T')[0]);
-  }
-  return results;
-}
-
 // ─── Compras Normales ───────────────────────────────────────────────
 
 const indexNormales = async (req, res, next) => {
@@ -212,7 +199,7 @@ const storeTasaCero = async (req, res, next) => {
 
     const n         = cuotasNumero;
     const montoCuota = Math.round((montoNumerico / n) * 100) / 100;
-    const fechas    = calcFechasPago(fecha_compra, tarjeta.dia_pago, n);
+    const fechas    = calcFechasCuotas(fecha_compra, tarjeta.dia_corte, tarjeta.dia_pago, n);
 
     await CuotaMensual.bulkCreate(
       fechas.map((fecha, i) => ({
@@ -298,7 +285,7 @@ const updateTasaCero = async (req, res, next) => {
       await CuotaMensual.destroy({ where: { tasa_cero_id: compra.id }, transaction: t });
 
       const montoCuota = Math.round((newMontoTotal / newTotalCuotas) * 100) / 100;
-      const fechas     = calcFechasPago(newFecha, tarjeta.dia_pago, newTotalCuotas);
+      const fechas     = calcFechasCuotas(newFecha, tarjeta.dia_corte, tarjeta.dia_pago, newTotalCuotas);
 
       await CuotaMensual.bulkCreate(
         fechas.map((fecha, i) => ({

@@ -585,6 +585,49 @@ test('créditos generan cronograma, exigen orden, registran cuotas y revierten a
   assert.equal(await CuotaCredito.count({ where: { credito_id: otro.data.id } }), 0);
 });
 
+test('las cuotas tasa cero se fechan según el ciclo de corte y pago (DEC-007)', async (t) => {
+  const alta = await invocar(tarjetasController.store, { body: {
+    nombre: 'IT tarjeta fechas', banco: 'Pruebas', limite_credito: 1000, dia_corte: 24, dia_pago: 18,
+  } });
+  assert.equal(alta.status, 201);
+  const tarjetaId = alta.data.id;
+  t.after(async () => {
+    const compras = await CompraTasaCero.findAll({ where: { tarjeta_id: tarjetaId }, attributes: ['id'] });
+    await CuotaMensual.destroy({ where: { tasa_cero_id: compras.map((compra) => compra.id) } });
+    await CompraTasaCero.destroy({ where: { tarjeta_id: tarjetaId } });
+    await Tarjeta.destroy({ where: { id: tarjetaId } });
+  });
+
+  const fechasDe = (compra) => [...compra.cuotas]
+    .sort((a, b) => a.numero_cuota - b.numero_cuota)
+    .map((cuota) => String(cuota.fecha_estimada_pago).slice(0, 10));
+
+  // Antes del corte (día 10 <= 24): entra al corte de noviembre y paga el 18 de diciembre.
+  const antes = await invocar(comprasController.storeTasaCero, { body: {
+    tarjeta_id: tarjetaId, nombre: 'Antes del corte', monto_total: 90, total_cuotas: 3, fecha_compra: '2026-11-10',
+  } });
+  assert.equal(antes.status, 201);
+  assert.deepEqual(fechasDe(antes.data), ['2026-12-18', '2027-01-18', '2027-02-18']);
+
+  // Después del corte (día 25 > 24): entra al corte de diciembre y paga el 18 de enero.
+  const despues = await invocar(comprasController.storeTasaCero, { body: {
+    tarjeta_id: tarjetaId, nombre: 'Después del corte', monto_total: 100, total_cuotas: 2, fecha_compra: '2026-11-25',
+  } });
+  assert.equal(despues.status, 201);
+  assert.deepEqual(fechasDe(despues.data), ['2027-01-18', '2027-02-18']);
+
+  // Editar la fecha recalcula las cuotas con la misma regla.
+  const editada = await invocar(comprasController.updateTasaCero, {
+    params: { id: despues.data.id }, body: { fecha_compra: '2026-11-24' },
+  });
+  assert.equal(editada.status, 200);
+  assert.deepEqual(fechasDe(editada.data), ['2026-12-18', '2027-01-18']);
+
+  // Los montos siguen sumando el total, con la diferencia de redondeo en la última cuota.
+  const montos = antes.data.cuotas.map((cuota) => Math.round(parseFloat(cuota.monto_cuota) * 100));
+  assert.equal(montos.reduce((suma, monto) => suma + monto, 0), 9000);
+});
+
 test('tarjetas, compras normales y tasa cero, calendario y pago son idempotentes', async (t) => {
   const cuenta = await crearCuenta(1000);
   const alta = await invocar(tarjetasController.store, { body: {

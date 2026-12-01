@@ -6,6 +6,7 @@ const { parsearCentavos, aCentavos, desdeCentavos } = require('../src/utils/mont
 const { calcularSaldoPrestamo } = require('../src/utils/saldosPrestamo');
 const { clasificarPrestamo } = require('../src/utils/clasificacionPrestamo');
 const { resumirSaldosTarjeta } = require('../src/utils/saldosTarjeta');
+const { calcFechasCuotas } = require('../src/utils/fechasCuotas');
 const { bloquearRegistros } = require('../src/utils/bloqueos');
 const { archivarMovimientos } = require('../src/utils/archivarMovimientos');
 
@@ -137,4 +138,21 @@ test('la descripción archivada no excede el tamaño VARCHAR(255)', async () => 
 
   assert.equal(movimiento.descripcion.length, 255);
   assert.match(movimiento.descripcion, /Ficha de inversión #4 archivada/);
+});
+
+test('calcFechasCuotas usa el ciclo de corte y pago del calendario', () => {
+  // Compra antes o en el corte: la primera cuota vence en el pago de ese corte.
+  assert.deepEqual(calcFechasCuotas('2026-11-10', 24, 18, 3), ['2026-12-18', '2027-01-18', '2027-02-18']);
+  assert.deepEqual(calcFechasCuotas('2026-11-24', 24, 18, 1), ['2026-12-18']);
+  // Compra después del corte: entra al corte del mes siguiente.
+  assert.deepEqual(calcFechasCuotas('2026-11-25', 24, 18, 2), ['2027-01-18', '2027-02-18']);
+  // Pago posterior al corte dentro del mismo mes.
+  assert.deepEqual(calcFechasCuotas('2026-12-03', 5, 20, 2), ['2026-12-20', '2027-01-20']);
+  assert.deepEqual(calcFechasCuotas('2026-12-06', 5, 20, 2), ['2027-01-20', '2027-02-20']);
+});
+
+test('calcFechasCuotas limita días inexistentes al fin de mes', () => {
+  assert.deepEqual(calcFechasCuotas('2026-12-20', 10, 31, 3), ['2027-01-31', '2027-02-28', '2027-03-31']);
+  assert.deepEqual(calcFechasCuotas('2027-02-28', 31, 15, 1), ['2027-03-15']);
+  assert.deepEqual(calcFechasCuotas('2026-12-31', 31, 31, 2), ['2027-01-31', '2027-02-28']);
 });

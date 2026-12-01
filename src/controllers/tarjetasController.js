@@ -8,7 +8,7 @@ const { calcularSaldosTarjeta } = require('../utils/saldosTarjeta');
 const index = async (req, res, next) => {
   try {
     const page  = Math.max(1, parseInt(req.query.page) || 1);
-    const limit = 10;
+    const limit  = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
     const offset = (page - 1) * limit;
 
     const { count, rows } = await Tarjeta.findAndCountAll({
