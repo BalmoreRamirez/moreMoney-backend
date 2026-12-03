@@ -586,6 +586,77 @@ test('créditos generan cronograma, exigen orden, registran cuotas y revierten a
   assert.equal(await CuotaCredito.count({ where: { credito_id: otro.data.id } }), 0);
 });
 
+test('editar créditos regenera cuotas e ingreso, mueve cuenta y cupo, y se rechaza con pagos (SPEC-028)', async (t) => {
+  const cuentaA = await crearCuenta(0);
+  const cuentaB = await crearCuenta(0);
+  const cuentaPago = await crearCuenta(1000);
+  const tarjeta = await invocar(tarjetasController.store, { body: {
+    nombre: 'IT tarjeta editar', banco: 'Pruebas', limite_credito: 500,
+    dia_corte: 24, dia_pago: 18, cuenta_pago_id: cuentaPago.id,
+  } });
+  const tarjetaId = tarjeta.data.id;
+  const ids = [];
+  t.after(async () => {
+    await Transaccion.destroy({ where: { cuenta_id: [cuentaA.id, cuentaB.id, cuentaPago.id] } });
+    await CuotaCredito.destroy({ where: { credito_id: ids } });
+    await CreditoRecibido.destroy({ where: { id: ids } });
+    await Tarjeta.destroy({ where: { id: tarjetaId } });
+    await cuentaA.destroy(); await cuentaB.destroy(); await cuentaPago.destroy();
+  });
+  const saldo = async (c) => (await Cuenta.calcularSaldo(c.id, sequelize)).saldo_actual;
+  const disponible = async () => (await invocar(tarjetasController.show, { params: { id: tarjetaId } })).data.saldos.saldo_disponible;
+  const base = { nombre: 'IT editable', capital: 100, tipo_interes: 'simple', tasa_mensual: 0, num_cuotas: 2, fecha_inicio: '2026-11-10', cuenta_id: cuentaA.id, tarjeta_id: null };
+  const editar = (id, extra) => invocar(creditosController.update, { params: { id }, body: { ...base, ...extra } });
+
+  const alta = await invocar(creditosController.store, { body: base });
+  ids.push(alta.data.id);
+  assert.equal(await saldo(cuentaA), 100);
+
+  // CA-01: cambia capital, cuotas, interés y fecha; cuotas e ingreso se regeneran.
+  const cambio = await editar(alta.data.id, { capital: 150, num_cuotas: 3, tipo_interes: 'compuesto', tasa_mensual: 0.02, nombre: 'IT editado' });
+  assert.equal(cambio.status, 200);
+  assert.equal(cambio.data.cuotas.length, 3);
+  assert.equal(cambio.data.nombre, 'IT editado');
+  assert.equal(await saldo(cuentaA), 150);
+  assert.equal(await Transaccion.count({ where: { referencia_tipo: 'credito_recibido', referencia_id: alta.data.id } }), 1);
+
+  // CA-02: mover a otra cuenta; si la anterior no conserva el capital, 422 sin cambios.
+  const mover = await editar(alta.data.id, { capital: 150, cuenta_id: cuentaB.id });
+  assert.equal(mover.status, 200);
+  assert.equal(await saldo(cuentaA), 0);
+  assert.equal(await saldo(cuentaB), 150);
+  await Transaccion.create({ cuenta_id: cuentaB.id, tipo: 'egreso', monto: 100, descripcion: 'gasto', fecha: '2026-11-11' });
+  const sinFondos = await editar(alta.data.id, { capital: 150, cuenta_id: cuentaA.id });
+  assert.equal(sinFondos.status, 422);
+  assert.equal(await saldo(cuentaB), 50);
+  assert.equal((await CreditoRecibido.findByPk(alta.data.id)).cuenta_id, cuentaB.id);
+  await Transaccion.destroy({ where: { cuenta_id: cuentaB.id, descripcion: 'gasto' } });
+
+  // CA-03: pasar a tarjeta consume cupo; excederlo da 422; volver a banco lo libera.
+  assert.equal((await editar(alta.data.id, { capital: 600, tarjeta_id: tarjetaId })).status, 422);
+  assert.equal(await disponible(), 500);
+  const aTarjeta = await editar(alta.data.id, { capital: 300, cuenta_id: cuentaB.id, tarjeta_id: tarjetaId });
+  assert.equal(aTarjeta.status, 200);
+  assert.equal(await disponible(), 200);
+  const reedit = await editar(alta.data.id, { capital: 450, cuenta_id: cuentaB.id, tarjeta_id: tarjetaId });
+  assert.equal(reedit.status, 200);
+  assert.equal(await disponible(), 50);
+  const aBanco = await editar(alta.data.id, { capital: 450, cuenta_id: cuentaB.id, tarjeta_id: null });
+  assert.equal(aBanco.status, 200);
+  assert.equal(await disponible(), 500);
+
+  // CA-04: inexistente y con cuotas pagadas.
+  assert.equal((await editar(999999, {})).status, 404);
+  const pagable = await invocar(creditosController.store, { body: { ...base, nombre: 'IT con pago', cuenta_id: cuentaPago.id } });
+  ids.push(pagable.data.id);
+  const cuota = [...pagable.data.cuotas].sort((a, b) => a.numero_cuota - b.numero_cuota)[0];
+  const pago = await invocar(creditosController.pagarCuota, {
+    params: { id: pagable.data.id, cuotaId: cuota.id }, body: { cuenta_pago_id: cuentaPago.id, fecha_pago: '2026-11-11' },
+  });
+  assert.equal(pago.status, 200);
+  assert.equal((await editar(pagable.data.id, { cuenta_id: cuentaPago.id })).status, 422);
+});
+
 test('créditos sobre tarjeta consumen cupo, se pagan con el corte y se revierten (SPEC-020)', async (t) => {
   const cuentaDestino = await crearCuenta(0);
   const cuentaPago = await crearCuenta(1000);
