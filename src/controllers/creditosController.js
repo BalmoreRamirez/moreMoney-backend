@@ -5,67 +5,9 @@ const { CreditoRecibido, CuotaCredito, Cuenta, Tarjeta, Transaccion, sequelize }
 const { bloquearRegistros } = require('../utils/bloqueos');
 const { calcularSaldosTarjeta } = require('../utils/saldosTarjeta');
 const { calcFechasCuotas } = require('../utils/fechasCuotas');
+const { generarCuotasSimple, generarCuotasCompuesto, validarCapitalPorCuotas } = require('../utils/cronogramaCredito');
 
 // ─── helpers ────────────────────────────────────────────────────────────────
-
-function sumarFechaMeses(fechaStr, meses) {
-  const [year, month, day] = fechaStr.split('-').map(Number);
-  const target = new Date(Date.UTC(year, month - 1 + meses, 1));
-  const lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
-  target.setUTCDate(Math.min(day, lastDay));
-  return target.toISOString().slice(0, 10);
-}
-
-function generarCuotasSimple(capital, tasa, n, fechaInicio) {
-  const cap = parseFloat(capital);
-  const r   = parseFloat(tasa);
-  const capitalCuota  = parseFloat((cap / n).toFixed(2));
-  const interesCuota  = parseFloat((cap * r).toFixed(2));
-  const totalCuota    = parseFloat((capitalCuota + interesCuota).toFixed(2));
-
-  return Array.from({ length: n }, (_, i) => ({
-    numero_cuota:      i + 1,
-    capital_cuota:     i === n - 1
-      ? parseFloat((cap - capitalCuota * (n - 1)).toFixed(2))
-      : capitalCuota,
-    interes_cuota:     interesCuota,
-    monto_total_cuota: totalCuota,
-    fecha_estimada:    sumarFechaMeses(fechaInicio, i + 1),
-    estado:            'pendiente',
-  }));
-}
-
-function generarCuotasCompuesto(capital, tasa, n, fechaInicio) {
-  const cap = parseFloat(capital);
-  const r   = parseFloat(tasa);
-
-  const cuotaFija = r === 0
-    ? parseFloat((cap / n).toFixed(2))
-    : parseFloat((cap * r * Math.pow(1 + r, n) / (Math.pow(1 + r, n) - 1)).toFixed(2));
-
-  let saldo = cap;
-  return Array.from({ length: n }, (_, i) => {
-    const esUltima     = i === n - 1;
-    const interesCuota = parseFloat((saldo * r).toFixed(2));
-    // B1: Última cuota absorbe el saldo restante para evitar error acumulado de redondeo
-    const capitalCuota = esUltima
-      ? parseFloat(saldo.toFixed(2))
-      : parseFloat((cuotaFija - interesCuota).toFixed(2));
-    const totalCuota   = esUltima
-      ? parseFloat((capitalCuota + interesCuota).toFixed(2))
-      : cuotaFija;
-    saldo = parseFloat((saldo - capitalCuota).toFixed(2));
-
-    return {
-      numero_cuota:      i + 1,
-      capital_cuota:     capitalCuota,
-      interes_cuota:     interesCuota,
-      monto_total_cuota: totalCuota,
-      fecha_estimada:    sumarFechaMeses(fechaInicio, i + 1),
-      estado:            'pendiente',
-    };
-  });
-}
 
 // Tabla de amortización; en tarjeta, las fechas siguen el ciclo de corte y pago (DEC-007).
 function construirCuotas({ tipo_interes, capital, tasa_mensual, num_cuotas, fecha_inicio }, tarjeta) {
@@ -102,7 +44,13 @@ function mapCredito(c) {
   const proxima_cuota   = cuotas.find(q => q.estado === 'pendiente') || null;
   const cuotas_pagadas  = cuotas.filter(q => q.estado === 'pagada').length;
 
-  return { ...json, total_interes, total_deuda, total_pagado, saldo_pendiente, proxima_cuota, cuotas_pagadas };
+  // Fechas de pago (SPEC-029): la próxima cuota pendiente y la última del cronograma.
+  const ordenadas = [...cuotas].sort((a, b) => a.numero_cuota - b.numero_cuota);
+  const dia = (q) => (q ? String(q.fecha_estimada).slice(0, 10) : null);
+  const fecha_proximo_pago = dia(proxima_cuota);
+  const fecha_fin = dia(ordenadas[ordenadas.length - 1]);
+
+  return { ...json, total_interes, total_deuda, total_pagado, saldo_pendiente, proxima_cuota, cuotas_pagadas, fecha_proximo_pago, fecha_fin };
 }
 
 // ─── CRUD ────────────────────────────────────────────────────────────────────
@@ -136,6 +84,9 @@ const store = async (req, res, next) => {
   const t = await sequelize.transaction();
   try {
     const { nombre, capital, tipo_interes, tasa_mensual, num_cuotas, fecha_inicio, cuenta_id, proposito_tipo, proposito_id } = req.body;
+
+    const errorCuotas = validarCapitalPorCuotas(capital, num_cuotas);
+    if (errorCuotas) { await t.rollback(); return res.status(422).json({ error: errorCuotas }); }
 
     const cuenta = await Cuenta.findByPk(cuenta_id);
     if (!cuenta) { await t.rollback(); return res.status(404).json({ error: 'Cuenta no encontrada' }); }
@@ -203,6 +154,8 @@ const update = async (req, res, next) => {
     }
 
     const { nombre, capital, tipo_interes, tasa_mensual, num_cuotas, fecha_inicio, cuenta_id, proposito_tipo, proposito_id } = req.body;
+    const errorCuotas = validarCapitalPorCuotas(capital, num_cuotas);
+    if (errorCuotas) return await fallo(422, errorCuotas);
     const tarjetaId = req.body.tarjeta_id ? Number(req.body.tarjeta_id) : null;
     const cuentaViejaId = Number(credito.cuenta_id);
     const cuentaNuevaId = Number(cuenta_id);

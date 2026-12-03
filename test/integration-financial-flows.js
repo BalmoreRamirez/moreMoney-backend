@@ -586,6 +586,54 @@ test('créditos generan cronograma, exigen orden, registran cuotas y revierten a
   assert.equal(await CuotaCredito.count({ where: { credito_id: otro.data.id } }), 0);
 });
 
+test('créditos exponen fechas de pago, rechazan capital menor que las cuotas y cierran con la última cuota (SPEC-029)', async (t) => {
+  const cuenta = await crearCuenta(1000);
+  const tarjeta = await invocar(tarjetasController.store, { body: {
+    nombre: 'IT tarjeta fechas', banco: 'Pruebas', limite_credito: 500,
+    dia_corte: 24, dia_pago: 18, cuenta_pago_id: cuenta.id,
+  } });
+  const ids = [];
+  t.after(async () => {
+    await Transaccion.destroy({ where: { cuenta_id: cuenta.id } });
+    await CuotaCredito.destroy({ where: { credito_id: ids } });
+    await CreditoRecibido.destroy({ where: { id: ids } });
+    await Tarjeta.destroy({ where: { id: tarjeta.data.id } });
+    await cuenta.destroy();
+  });
+  const base = { nombre: 'IT fechas', capital: 90, tipo_interes: 'simple', tasa_mensual: 0.01, num_cuotas: 3, fecha_inicio: '2026-11-10', cuenta_id: cuenta.id };
+
+  // Banco: mes a mes desde el inicio; fin = última cuota.
+  const banco = await invocar(creditosController.store, { body: base });
+  ids.push(banco.data.id);
+  assert.equal(banco.data.fecha_proximo_pago, '2026-12-10');
+  assert.equal(banco.data.fecha_fin, '2027-02-10');
+
+  // Tarjeta: día de pago del corte (compra antes del corte del 24 → pago 18 de diciembre).
+  const tc = await invocar(creditosController.store, { body: { ...base, tarjeta_id: tarjeta.data.id } });
+  ids.push(tc.data.id);
+  assert.equal(tc.data.fecha_proximo_pago, '2026-12-18');
+  assert.equal(tc.data.fecha_fin, '2027-02-18');
+
+  // CA-06: capital en centavos menor que las cuotas.
+  const bajo = { ...base, capital: 0.05, num_cuotas: 7 };
+  assert.equal((await invocar(creditosController.store, { body: bajo })).status, 422);
+  assert.equal((await invocar(creditosController.update, { params: { id: banco.data.id }, body: bajo })).status, 422);
+  assert.equal((await CreditoRecibido.findByPk(banco.data.id)).num_cuotas, 3);
+
+  // CA-07: la última cuota paga el crédito y deja «Finaliza» en la fecha final.
+  const cuotas = [...banco.data.cuotas].sort((a, b) => a.numero_cuota - b.numero_cuota);
+  let ultimo;
+  for (const cuota of cuotas) {
+    ultimo = await invocar(creditosController.pagarCuota, {
+      params: { id: banco.data.id, cuotaId: cuota.id }, body: { cuenta_pago_id: cuenta.id, fecha_pago: '2026-12-10' },
+    });
+    assert.equal(ultimo.status, 200);
+  }
+  assert.equal(ultimo.data.estado, 'pagado');
+  assert.equal(ultimo.data.fecha_proximo_pago, null);
+  assert.equal(ultimo.data.fecha_fin, '2027-02-10');
+});
+
 test('editar créditos regenera cuotas e ingreso, mueve cuenta y cupo, y se rechaza con pagos (SPEC-028)', async (t) => {
   const cuentaA = await crearCuenta(0);
   const cuentaB = await crearCuenta(0);
