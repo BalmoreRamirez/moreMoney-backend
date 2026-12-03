@@ -58,7 +58,10 @@ const show = async (req, res, next) => {
 
     const creditos = await CreditoRecibido.findAll({
       where: { tarjeta_id: tarjeta.id },
-      include: [{ model: CuotaCredito, as: 'cuotas' }],
+      include: [
+        { model: CuotaCredito, as: 'cuotas' },
+        { model: Cuenta, as: 'cuenta', attributes: ['id', 'nombre', 'tipo'], required: false },
+      ],
       order: [['fecha_inicio', 'DESC'], [{ model: CuotaCredito, as: 'cuotas' }, 'numero_cuota', 'ASC']],
     });
 
